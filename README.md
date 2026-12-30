@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/SaiYashwanthRanga/nesca-topic-social-feed/actions/workflows/ci.yml/badge.svg)](https://github.com/SaiYashwanthRanga/nesca-topic-social-feed/actions/workflows/ci.yml)
 
+**Live demo:** https://nesca-topic-social-feed.onrender.com (free hosting: the first load after a quiet spell takes 30–60 s to wake up)
+
 Enter keywords or #tags ("latest AI updates", "#LLM") and get **one scrollable feed of
 real, recent posts** from several platforms. Each card shows the original creator, the
 platform, the publication time and a link to the original.
