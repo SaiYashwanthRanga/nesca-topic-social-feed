@@ -16,8 +16,8 @@ API = "https://dev.to/api/articles/latest"
 NAME = "DEV Community"
 
 
-async def _one(client: httpx.AsyncClient, topic: Topic, cutoff: datetime) -> list[FeedItem]:
-    resp = await client.get(API, params={"tag": topic.hashtag, "per_page": 20},
+async def _one(client: httpx.AsyncClient, topic: Topic, tag: str, cutoff: datetime) -> list[FeedItem]:
+    resp = await client.get(API, params={"tag": tag, "per_page": 20},
                             headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.forem.api-v1+json"},
                             timeout=10)
     if resp.status_code == 429:
@@ -48,7 +48,11 @@ async def _one(client: httpx.AsyncClient, topic: Topic, cutoff: datetime) -> lis
 
 async def fetch(client: httpx.AsyncClient, topics: list[Topic], days: int, lang: str | None) -> list[FeedItem]:
     cutoff = datetime.now(timezone.utc) - timedelta(days=days)
-    results = await asyncio.gather(*(_one(client, t, cutoff) for t in topics), return_exceptions=True)
+    # AI expansion gives real DEV tags ("machinelearning"), or none for non-tech topics (skip DEV then).
+    jobs = [(t, tag) for t in topics for tag in (t.dev_tags if t.expanded else [t.hashtag])[:2]]
+    if not jobs:
+        return []
+    results = await asyncio.gather(*(_one(client, t, tag, cutoff) for t, tag in jobs), return_exceptions=True)
     items = [i for r in results if not isinstance(r, Exception) for i in r]
     errors = [r for r in results if isinstance(r, Exception)]
     if not items and errors:

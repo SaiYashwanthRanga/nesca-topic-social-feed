@@ -42,7 +42,8 @@ def html_to_text(html: str) -> str:
 
 
 async def fetch(client: httpx.AsyncClient, topics: list[Topic], days: int, lang: str | None) -> list[FeedItem]:
-    first, *rest = [t.hashtag for t in topics]
+    wanted = list(dict.fromkeys(tag for t in topics for tag in t.all_hashtags))[:8]
+    first, *rest = wanted
     params: list[tuple[str, str | int]] = [("limit", 40)] + [("any[]", tag) for tag in rest]
     resp = await client.get(f"{INSTANCE}/api/v1/timelines/tag/{first}", params=params,
                             headers={"User-Agent": USER_AGENT}, timeout=10)
@@ -72,6 +73,6 @@ async def fetch(client: httpx.AsyncClient, topics: list[Topic], days: int, lang:
             published_at=s.get("created_at", ""), images=images[:4],
             stats={"likes": s.get("favourites_count", 0), "boosts": s.get("reblogs_count", 0),
                    "replies": s.get("replies_count", 0)},
-            matched=next((t.raw for t in topics if t.hashtag in tags), topics[0].raw),
+            matched=next((t.raw for t in topics if set(t.all_hashtags) & set(tags)), topics[0].raw),
         ))
     return items

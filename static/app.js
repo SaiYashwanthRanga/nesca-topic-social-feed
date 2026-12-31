@@ -149,6 +149,7 @@ function apply(d) {
   state.items = d.items;
   state.sources = d.sources;
   state.topics = d.topics;
+  state.ai = d.ai || null;
   state.generatedAt = d.generated_at;
   if (state.filter !== "all" && !state.items.some((i) => i.platform === state.filter)) state.filter = "all";
 }
@@ -235,11 +236,29 @@ function renderRail() {
     li.append(st);
     return li;
   }));
-  $("topicList").replaceChildren(...(state.topics.length ? state.topics.map((t) => {
+  const rows = state.topics.map((t) => {
     const li = el("li");
-    li.append(el("span", "raw", t.raw), " → text ", el("code", "", t.phrase), " · tag ", el("code", "", `#${t.hashtag}`));
+    const head = el("div", "topic-head");
+    head.append(el("span", "raw", t.raw));
+    if (t.expanded) head.append(el("span", "ai-badge", "AI"));
+    li.append(head);
+    const line = (label, values) => {
+      const d = el("div", "topic-line");
+      d.append(el("span", "k", label), ...values.map((v) => el("code", "", v)));
+      return d;
+    };
+    li.append(line("Text", [t.phrase]));
+    li.append(line("Tags", [t.hashtag, ...(t.hashtags || [])].map((h) => `#${h}`)));
+    if (t.expanded) li.append(line("DEV", t.dev_tags?.length ? t.dev_tags : ["skipped, not a tech topic"]));
     return li;
-  }) : [el("li", "", "Add a topic to see how it is searched.")]));
+  });
+  if (state.ai?.filtered_out) {
+    const n = state.ai.filtered_out;
+    rows.push(el("li", "ai-note", `AI relevance filter hid ${n} off-topic post${n === 1 ? "" : "s"}.`));
+  } else if (state.topics.length && state.ai && !state.ai.enabled) {
+    rows.push(el("li", "ai-note muted", "AI layer off (no OPENAI_API_KEY): keyword search only."));
+  }
+  $("topicList").replaceChildren(...(rows.length ? rows : [el("li", "", "Add a topic to see how it is searched.")]));
 }
 function describeSource(id) {
   return {

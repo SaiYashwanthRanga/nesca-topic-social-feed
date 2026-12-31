@@ -20,6 +20,15 @@ class Topic:
     raw: str                 # what the user typed, e.g. "latest AI updates"
     phrase: str              # cleaned phrase for full-text search engines, e.g. "AI"
     hashtag: str             # single tag for hashtag-only platforms, e.g. "ai"
+    hashtags: list[str] = field(default_factory=list)   # extra Mastodon tags (AI expansion)
+    dev_tags: list[str] = field(default_factory=list)   # dev.to tags (AI expansion)
+    label: str = ""          # clean display title, e.g. "AI"
+    about: str = ""          # what a relevant post is about (used by the relevance filter)
+    expanded: bool = False   # True when the AI layer produced these terms
+
+    @property
+    def all_hashtags(self) -> list[str]:
+        return [self.hashtag, *self.hashtags]
 
 
 def normalise_topics(inputs: list[str], limit: int = 5) -> list[Topic]:

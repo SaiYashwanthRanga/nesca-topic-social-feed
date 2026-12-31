@@ -35,6 +35,20 @@ Open http://localhost:8002. Tests (offline): `pip install -r requirements-dev.tx
 **Free YouTube key (about 3 minutes, no billing):** console.cloud.google.com → new project →
 *APIs & Services → Library* → enable **YouTube Data API v3** → *Credentials → Create API key*.
 
+
+## AI layer (optional, `OPENAI_API_KEY`)
+
+`app/llm.py` adds two gpt-4o-mini steps (strict JSON schema, temperature 0, cached, safe fallback):
+
+1. **Topic expansion:** each topic becomes a clean text phrase (YouTube, Hacker News), 2-4 *specific*
+   Mastodon hashtags and valid DEV tags (skipped for non-tech topics). Broad umbrella tags are
+   banned in the prompt because they pulled in noise.
+2. **Relevance filter:** the model reads titles and snippets and returns a **drop list with
+   reasons** (different meaning of the word, passing mention, spam). A drop list rather than a
+   keep list: models omit items from long lists, and an omission must mean "keep". In testing the
+   keep-list version hid 67 of 97 AI posts; the drop-list version hides about 7.
+   Verdicts are cached per post, so background polling only scores new posts.
+
 ## User journey
 
 1. **Topic discovery**: type keywords or #tags (Enter or comma adds a chip, Backspace removes one),

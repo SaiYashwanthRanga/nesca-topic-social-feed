@@ -14,6 +14,7 @@ from fastapi import FastAPI, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
+from . import llm
 from .core import SourceError, StaleCache, normalise_topics
 from .sources import devto, hackernews, mastodon, youtube
 
@@ -49,7 +50,8 @@ app = FastAPI(title="Topic Feed", lifespan=lifespan)
 
 async def _run_source(name: str, topics, days: int, lang: str | None, force: bool) -> tuple[dict, list[dict]]:
     module = SOURCES[name]
-    key = f"{name}:{days}:{lang}:{'|'.join(t.hashtag + '/' + t.phrase for t in topics)}"
+    terms = "|".join(f"{','.join(t.all_hashtags)}/{t.phrase}/{','.join(t.dev_tags)}" for t in topics)
+    key = f"{name}:{days}:{lang}:{terms}"
     ttl = CACHE_TTL.get(name, DEFAULT_TTL)
     status = {"id": name, "name": module.NAME, "state": "ok", "message": "", "count": 0, "cached": False}
 
@@ -96,7 +98,7 @@ async def feed(tags: list[str] = Query(default=[], max_length=10),
                refresh: bool = False):
     # Accept either repeated ?tags= or one comma-separated ?q= string.
     raw = list(tags) + ([s for s in (q or "").split(",")] if q else [])
-    topics = normalise_topics(raw)
+    topics = await llm.expand_topics(app.state.http, raw) or normalise_topics(raw)
     if not topics:
         return JSONResponse({"error": "Add at least one keyword or #tag, e.g. “latest AI updates”."}, status_code=400)
     language = None if lang == "any" else lang
@@ -110,8 +112,10 @@ async def feed(tags: list[str] = Query(default=[], max_length=10),
                 seen.add(item["url"])
                 items.append(item)
     items.sort(key=lambda i: _ts(i["published_at"]), reverse=True)
+    items, removed = await llm.filter_relevant(app.state.http, topics, items)
     return {
         "topics": [t.__dict__ for t in topics],
+        "ai": {"enabled": llm.enabled(), "expanded": any(t.expanded for t in topics), "filtered_out": removed},
         "items": items,
         "sources": statuses,
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -120,7 +124,7 @@ async def feed(tags: list[str] = Query(default=[], max_length=10),
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "youtube_configured": bool(os.getenv("YOUTUBE_API_KEY"))}
+    return {"ok": True, "youtube_configured": bool(os.getenv("YOUTUBE_API_KEY")), "llm_configured": llm.enabled()}
 
 
 @app.get("/")
