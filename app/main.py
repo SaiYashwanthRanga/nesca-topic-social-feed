@@ -4,7 +4,9 @@ Run:  uvicorn app.main:app --reload --port 8002
 """
 
 import asyncio
+import hashlib
 import os
+import re
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
@@ -12,7 +14,7 @@ from pathlib import Path
 
 import httpx
 from fastapi import FastAPI, Query, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from . import gateway, llm, summary
@@ -220,7 +222,21 @@ async def health():
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC / "index.html")
+    """The page, with a fingerprint on each script and style link, so a new page never runs an old saved script."""
+    def stamp(link: re.Match) -> str:
+        file = STATIC / link[1]
+        return f"{link[0]}?v={hashlib.sha256(file.read_bytes()).hexdigest()[:10]}" if file.is_file() else link[0]
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    return HTMLResponse(re.sub(r"/static/([\w.-]+\.(?:js|css))", stamp, page))
+
+
+@app.middleware("http")
+async def check_for_updates(request: Request, call_next):
+    """Browsers may keep the page and its files, but must ask whether they changed (usually a tiny 304 reply)."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
