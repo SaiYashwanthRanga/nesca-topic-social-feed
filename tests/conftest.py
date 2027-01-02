@@ -3,7 +3,7 @@ import json
 import httpx
 import pytest
 
-from app import gateway, summary
+from app import gateway, main, summary
 
 
 @pytest.fixture(autouse=True)
@@ -15,6 +15,8 @@ def isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(gateway, "_db", None)
     gateway._visitors.clear()
     summary.recent._data.clear()
+    main._failed.clear()
+    main._running.clear()
 
 
 @pytest.fixture

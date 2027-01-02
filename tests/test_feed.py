@@ -92,3 +92,54 @@ async def test_youtube_without_key_is_skipped(monkeypatch):
     with pytest.raises(SourceError) as e:
         await youtube.fetch(None, [], 7, None)
     assert e.value.code == "not_configured"
+
+
+async def test_failed_ai_search_keeps_the_plain_results(monkeypatch):
+    from app.core import Topic, normalise_topics
+    main._cache._data.clear()
+    main.app.state.http = None
+    plain, smart = normalise_topics(["space"]), [Topic(raw="space", phrase="space", hashtag="nasa", expanded=True)]
+    fake_sources(monkeypatch, mastodon=[item("mastodon", 1, "2026-12-30T07:00:00Z")])
+    await main._run_source("mastodon", plain, 7, "en", False)
+    fake_sources(monkeypatch, mastodon=httpx.ReadTimeout("slow"))
+    status, items = await main._run_source("mastodon", smart, 7, "en", False, plain)
+    assert status["state"] == "ok" and len(items) == 1
+
+
+async def test_slow_source_does_not_delay_first_view_and_still_arrives(monkeypatch):
+    import asyncio
+
+    from app.core import normalise_topics
+    main._cache._data.clear()
+    main.app.state.http = None
+    calls = []
+
+    async def slow(client, topics, days, lang):
+        calls.append(1)
+        await asyncio.sleep(0.1)
+        return [item("mastodon", 1, "2026-12-30T07:00:00Z")]
+    monkeypatch.setattr(main.SOURCES["mastodon"], "fetch", slow)
+    topics = normalise_topics(["space"])
+    status, items = await main._run_source("mastodon", topics, 7, "en", False, wait=0.01)
+    assert status["state"] == "unavailable" and items == []
+    status, items = await main._run_source("mastodon", topics, 7, "en", False)     # joins the same fetch
+    assert status["state"] == "ok" and len(items) == 1 and len(calls) == 1
+
+
+async def test_failed_source_is_not_retried_at_once(monkeypatch):
+    from app.core import normalise_topics
+    main._cache._data.clear()
+    main.app.state.http = None
+    calls = []
+
+    async def broken(client, topics, days, lang):
+        calls.append(1)
+        raise httpx.ReadTimeout("slow")
+    monkeypatch.setattr(main.SOURCES["hackernews"], "fetch", broken)
+    topics = normalise_topics(["space"])
+    for _ in range(3):
+        status, _items = await main._run_source("hackernews", topics, 7, "en", False)
+        assert status["state"] == "error" and not status["late"]
+    assert len(calls) == 1
+    await main._run_source("hackernews", topics, 7, "en", True)     # the refresh button does try again
+    assert len(calls) == 2

@@ -223,7 +223,7 @@ function render(animate, headOnly = false) {
   const summary = el("div", "summary");
   summary.append(el("b", "", String(state.items.length)), ` posts from `, el("b", "", String(live.length)), ` platform${live.length === 1 ? "" : "s"} · updated ${timeAgo(state.generatedAt)}`);
   const notes = state.sources.filter((s) => s.state !== "ok" && s.state !== "not_configured").map((s) => note(`${s.name}: ${s.message}`, "warn", "alert"));
-  if (state.improving) { const s = el("span", "tidying"); s.append(icon("spark"), "AI is removing off-topic posts"); summary.append(s); }
+  if (state.improving) { const s = el("span", "tidying"); s.append(icon("spark"), "Improving your feed"); summary.append(s); }
   $("status").replaceChildren(summary, ...notes);
   renderCatchup();
   if (headOnly) return;
