@@ -1,7 +1,4 @@
-import json
-
 import httpx
-import pytest
 
 from app import llm
 from app.core import Topic
@@ -18,23 +15,6 @@ def test_expansion_is_validated():
     assert b.expanded is False and b.hashtag == "ipl"
 
 
-@pytest.fixture
-def openai(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    llm._expand_cache.clear()
-    llm._verdicts.clear()
-    sent = []
-
-    def client(payload):
-        def handler(request):
-            sent.append(json.loads(request.content))
-            if payload is None:
-                return httpx.Response(500)
-            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return client, sent
-
-
 ITEMS = [{"id": f"x:{n}", "platform": "mastodon", "title": "", "text": t} for n, t in
          enumerate(["New open-source LLM beats GPT-4o", "Tô aí na praia #ai", "Paper: diffusion models"])]
 TOPICS = [Topic(raw="AI", phrase="AI", hashtag="ai", about="Artificial intelligence", expanded=True)]
@@ -42,7 +22,7 @@ TOPICS = [Topic(raw="AI", phrase="AI", hashtag="ai", about="Artificial intellige
 
 async def test_filter_drops_off_topic_and_caches(openai):
     client, sent = openai
-    c = client({"drop": [{"n": 1, "reason": "Portuguese aí, not AI"}]})
+    c = client({"drop": [{"n": 1, "reason": "other_meaning"}]})
     kept, removed = await llm.filter_relevant(c, TOPICS, ITEMS)
     assert [i["id"] for i in kept] == ["x:0", "x:2"] and removed == 1
     kept, _ = await llm.filter_relevant(c, TOPICS, ITEMS)     # polling: no second call for the same posts

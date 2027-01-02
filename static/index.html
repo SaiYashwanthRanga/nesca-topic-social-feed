@@ -50,6 +50,7 @@
     <main class="col">
       <div id="suggest" class="suggest" aria-label="Suggested topics"></div>
       <div id="status" class="status" role="status" aria-live="polite"></div>
+      <div id="catchup" class="catchup" aria-live="polite" hidden></div>
       <button id="newBanner" class="new-pill" type="button" hidden></button>
       <ul id="feed" class="feed"></ul>
     </main>
@@ -63,6 +64,7 @@
         <ul id="topicList" class="topics"></ul>
         <p class="fine">Recency words like “latest” or “updates” are handled by sorting, not matching. With AI on, each topic is expanded into platform-specific hashtags and tags, and off-topic posts are hidden.</p>
       </section>
+      <p class="fine credit" id="cost"></p>
       <p class="fine credit">Content belongs to its creators. Every card links to the original post.</p>
     </aside>
   </div>

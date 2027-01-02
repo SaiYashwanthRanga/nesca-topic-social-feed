@@ -38,7 +38,8 @@ Open http://localhost:8002. Tests (offline): `pip install -r requirements-dev.tx
 
 ## AI layer (optional, `OPENAI_API_KEY`)
 
-`app/llm.py` adds two gpt-4o-mini steps (strict JSON schema, temperature 0, cached, safe fallback):
+The feed appears first, from plain keyword search. gpt-4o-mini then improves it in the background
+(`app/llm.py`, strict JSON schema, temperature 0, saved answers, safe fallback):
 
 1. **Topic expansion:** each topic becomes a clean text phrase (YouTube, Hacker News), 2-4 *specific*
    Mastodon hashtags and valid DEV tags (skipped for non-tech topics). Broad umbrella tags are
@@ -47,7 +48,20 @@ Open http://localhost:8002. Tests (offline): `pip install -r requirements-dev.tx
    reasons** (different meaning of the word, passing mention, spam). A drop list rather than a
    keep list: models omit items from long lists, and an omission must mean "keep". In testing the
    keep-list version hid 67 of 97 AI posts; the drop-list version hides about 7.
-   Verdicts are cached per post, so background polling only scores new posts.
+   Posts are judged in parallel batches and verdicts are saved per post.
+3. **Catch me up** (`app/summary.py`, on tap): a 3-5 point briefing written only from posts in the feed.
+   Each line must cite real posts, and a line with a number its posts don't contain is dropped.
+   This catches invented sources and figures, not every possible misreading, so the page says to check.
+
+If the reader has already scrolled or started a video, improvements wait behind a button instead of moving the feed.
+
+### Keeping the LLM cheap (`app/gateway.py`)
+
+- First paint and the 2-minute background checks never call the LLM.
+- Topic expansions and verdicts are saved and shared between visitors; briefings are reused for 15 minutes.
+- `LLM_DAILY_BUDGET_USD` (default $0.10) and an hourly limit per visitor. At either limit the plain feed carries on.
+- `/api/usage` shows today's spend, measured from returned token counts.
+- On free hosting the counter and saved answers reset when the service restarts, so also set a limit in the OpenAI account.
 
 ## User journey
 
@@ -68,6 +82,7 @@ browser (static/app.js)
    │  /api/feed?tags=…&days=7&lang=en
    ▼
 FastAPI (app/main.py)
+   ├─ first request: free; second request (ai=true): expand topics, judge new posts
    ├─ core.normalise_topics   "latest AI updates" → phrase "AI", hashtag "ai"
    ├─ asyncio.gather over sources, each with a 12 s timeout:
    │     youtube.py   one search call for all topics (q = "A | B"), 15-min cache
@@ -107,9 +122,9 @@ The brief asks for a permitted approach that respects each source's terms. I tes
 
 ## Limitations and next steps
 
-- Mastodon and DEV match **hashtags**, so multi-word topics are joined ("machine learning" →
-  #machinelearning). An LLM topic-expansion step (topic → related tags and synonyms) is the
-  obvious next feature.
+- Without an OpenAI key, multi-word topics are simply joined for hashtag platforms ("machine learning" →
+  #machinelearning).
+- YouTube always searches the typed keywords, not the AI's wording, to avoid spending its quota twice.
 - No relevance ranking yet, only time and a platform filter. Next: engagement-weighted ranking
   and de-duplication of the same story across platforms (embedding similarity).
 - At scale: a background ingestion worker per topic (instead of fetch-on-request), Redis,

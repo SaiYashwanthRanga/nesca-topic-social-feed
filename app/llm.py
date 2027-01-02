@@ -15,16 +15,17 @@ If the key is missing, the call fails or times out, the rules-based topics and
 the unfiltered feed are used, so the AI layer can only make results better.
 """
 
+import asyncio
 import json
-import os
 import re
 
 import httpx
 
+from . import gateway
 from .core import Topic, normalise_topics
 
-API = "https://api.openai.com/v1/chat/completions"
-MAX_SCORED = 80          # posts per relevance call (keeps latency and cost bounded)
+MAX_SCORED = 120         # newest posts judged per load (bounds the cost)
+BATCH = 40               # smaller batches run in parallel, so the wait is shorter
 
 EXPAND_PROMPT = """You prepare social-media searches. For each topic the user typed, return search terms \
 tuned for four platforms. Return only the JSON the schema asks for, one entry per topic, same order.
@@ -61,7 +62,7 @@ EXPAND_SCHEMA = {
 FILTER_PROMPT = """You are the relevance filter for a topic-based social feed. The user follows these topics:
 {topics}
 
-You get numbered posts (platform, title, snippet). Return ONLY the posts to DROP, each with a short reason. \
+You get numbered posts (platform, title, snippet). Return ONLY the posts to DROP, each with its reason. \
 Every post you do not list is kept, so list a post only when you are confident it should go. Drop a post when:
 - the keyword appears with a different meaning (e.g. Portuguese "aí" for #ai, Java the island for Java code,
   Apple fruit for Apple Inc.),
@@ -75,25 +76,12 @@ FILTER_SCHEMA = {
     "schema": {"type": "object", "additionalProperties": False, "required": ["drop"], "properties": {
         "drop": {"type": "array", "items": {
             "type": "object", "additionalProperties": False, "required": ["n", "reason"],
-            "properties": {"n": {"type": "integer"}, "reason": {"type": "string"}}}}}},
+            "properties": {"n": {"type": "integer"},
+                           "reason": {"type": "string", "enum": ["other_meaning", "passing_mention", "spam"]}}}}}},
 }
 
-_expand_cache: dict[str, list[Topic]] = {}
-_verdicts: dict[str, bool] = {}   # "<topics key>|<item id>" -> relevant?
-
-
 def enabled() -> bool:
-    return bool(os.getenv("OPENAI_API_KEY"))
-
-
-async def _ask(client: httpx.AsyncClient, system: str, user: str, schema: dict, timeout: float) -> dict:
-    resp = await client.post(
-        API, headers={"Authorization": f"Bearer {os.environ['OPENAI_API_KEY']}"}, timeout=timeout,
-        json={"model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"), "temperature": 0,
-              "response_format": {"type": "json_schema", "json_schema": schema},
-              "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}]})
-    resp.raise_for_status()
-    return json.loads(resp.json()["choices"][0]["message"]["content"])
+    return gateway.enabled()
 
 
 def _clean_tag(tag: str) -> str:
@@ -123,50 +111,65 @@ def topics_from_llm(raw: list[str], data: dict) -> list[Topic]:
     return out
 
 
-async def expand_topics(client: httpx.AsyncClient, raw: list[str]) -> list[Topic] | None:
-    if not enabled():
-        return None
+def _expand_key(rules: list[Topic]) -> str:
+    return "expand:" + "|".join(t.raw.lower() for t in rules)
+
+
+def known_topics(raw: list[str]) -> list[Topic] | None:
+    """An expansion someone already paid for, or None. Free, so the first paint can use it."""
     rules = normalise_topics(raw)
-    if not rules:
+    data = gateway.saved(_expand_key(rules)) if enabled() and rules else None
+    return topics_from_llm([t.raw for t in rules], data) if data else None
+
+
+async def expand_topics(client: httpx.AsyncClient, raw: list[str], visitor: str = "local") -> list[Topic] | None:
+    rules = normalise_topics(raw)
+    if not enabled() or not rules:
         return None
-    key = "|".join(t.raw.lower() for t in rules)
-    if key in _expand_cache:
-        return _expand_cache[key]
     try:
-        data = await _ask(client, EXPAND_PROMPT, json.dumps([t.raw for t in rules]), EXPAND_SCHEMA, timeout=8)
-    except Exception:
+        data = await gateway.ask(client, EXPAND_PROMPT, json.dumps([t.raw for t in rules]), EXPAND_SCHEMA,
+                                 visitor=visitor, key=_expand_key(rules), max_tokens=700, timeout=8)
+        return topics_from_llm([t.raw for t in rules], data)
+    except (gateway.Refused, AttributeError, TypeError):
         return None
-    topics = topics_from_llm([t.raw for t in rules], data)
-    if len(_expand_cache) > 300:
-        _expand_cache.clear()
-    _expand_cache[key] = topics
-    return topics
 
 
 def _snippet(item: dict) -> str:
     text = " ".join(f"{item.get('title', '')} {item.get('text', '')}".split())
-    return text[:220]
+    return text[:180]
 
 
-async def filter_relevant(client: httpx.AsyncClient, topics: list[Topic], items: list[dict]) -> tuple[list[dict], int]:
-    """Returns (kept items, number removed). Never raises: on failure everything is kept."""
+def _verdict_key(topics: list[Topic], item: dict) -> str:
+    return "|".join(sorted(t.raw.lower() for t in topics)) + f"|{item['id']}"
+
+
+def apply_known(topics: list[Topic], items: list[dict]) -> tuple[list[dict], int, list[dict]]:
+    """Hide posts already judged off-topic. Returns (kept, hidden count, posts never judged). Free."""
     if not enabled() or not items:
-        return items, 0
-    tkey = "|".join(t.hashtag for t in topics)
-    todo = [it for it in items if f"{tkey}|{it['id']}" not in _verdicts][:MAX_SCORED]
-    if todo:
-        described = "\n".join(f"- {t.label or t.raw}: {t.about or t.phrase}" for t in topics)
-        lines = "\n".join(f"{n}. [{it['platform']}] {_snippet(it)}" for n, it in enumerate(todo))
-        try:
-            data = await _ask(client, FILTER_PROMPT.format(topics=described), lines, FILTER_SCHEMA, timeout=12)
-            # "Drop list" rather than "keep list": models omit items from long lists, and an
-            # omission should mean "keep", so a lazy answer can't silently empty the feed.
-            drop = {d.get("n") for d in data.get("drop", []) if isinstance(d, dict)}
-            for n, it in enumerate(todo):
-                _verdicts[f"{tkey}|{it['id']}"] = n not in drop
-        except Exception:
-            return items, 0
-        if len(_verdicts) > 20000:
-            _verdicts.clear()
-    kept = [it for it in items if _verdicts.get(f"{tkey}|{it['id']}", True)]
-    return kept, len(items) - len(kept)
+        return items, 0, []
+    known = gateway.verdicts([_verdict_key(topics, it) for it in items])
+    kept = [it for it in items if known.get(_verdict_key(topics, it), True)]
+    return kept, len(items) - len(kept), [it for it in items if _verdict_key(topics, it) not in known]
+
+
+async def _judge(client: httpx.AsyncClient, topics: list[Topic], batch: list[dict], visitor: str) -> None:
+    described = "\n".join(f"- {t.label or t.raw}: {t.about or t.phrase}" for t in topics)
+    lines = "\n".join(f"{n}. [{it['platform']}] {_snippet(it)}" for n, it in enumerate(batch))
+    try:
+        data = await gateway.ask(client, FILTER_PROMPT.format(topics=described), lines, FILTER_SCHEMA,
+                                 visitor=visitor, max_tokens=500)
+    except gateway.Refused:
+        return
+    # "Drop list" rather than "keep list": models omit items from long lists, and an
+    # omission should mean "keep", so a lazy answer can't silently empty the feed.
+    drop = {d.get("n") for d in data.get("drop") or [] if isinstance(d, dict)}
+    gateway.save_verdicts({_verdict_key(topics, it): n not in drop for n, it in enumerate(batch)})
+
+
+async def filter_relevant(client: httpx.AsyncClient, topics: list[Topic], items: list[dict],
+                          visitor: str = "local") -> tuple[list[dict], int]:
+    """Judge the unjudged posts (in parallel batches), then hide the off-topic ones. On failure everything is kept."""
+    todo = apply_known(topics, items)[2][:MAX_SCORED]
+    await asyncio.gather(*(_judge(client, topics, todo[i:i + BATCH], visitor) for i in range(0, len(todo), BATCH)))
+    kept, hidden, _ = apply_known(topics, items)
+    return kept, hidden

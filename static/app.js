@@ -28,6 +28,7 @@ const ICONS = {
   info: '<circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4M12 8h.01"/>',
   wifi: '<path d="M12 20h.01M2 8.8a15 15 0 0 1 20 0M5 12.9a10 10 0 0 1 14 0M8.5 16.4a5 5 0 0 1 7 0"/>',
   layers: '<path d="m12.8 2.2 8.6 3.9a1 1 0 0 1 0 1.8l-8.6 3.9a2 2 0 0 1-1.6 0L2.6 7.9a1 1 0 0 1 0-1.8l8.6-3.9a2 2 0 0 1 1.6 0Z"/><path d="m22 17.6-9.2 4.2a2 2 0 0 1-1.6 0L2 17.6M22 12.6l-9.2 4.2a2 2 0 0 1-1.6 0L2 12.6"/>',
+  spark: '<path d="M12 3v4M12 17v4M3 12h4M17 12h4M6 6l2.5 2.5M15.5 15.5 18 18M6 18l2.5-2.5M15.5 8.5 18 6"/>',
   chat: '<path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/>',
 };
 function icon(name) {
@@ -96,12 +97,13 @@ $("refreshBtn").addEventListener("click", () => load({ refresh: true }));
 $("newBanner").addEventListener("click", showPending);
 
 // ---------- loading ----------
-function feedUrl(refresh) {
+function feedUrl({ refresh = false, ai = false } = {}) {
   const p = new URLSearchParams();
   state.tags.forEach((t) => p.append("tags", t));
   p.set("days", state.days);
   p.set("lang", state.lang);
   if (refresh) p.set("refresh", "true");
+  if (ai) p.set("ai", "true");
   return `/api/feed?${p}`;
 }
 
@@ -110,8 +112,11 @@ async function load({ refresh = false } = {}) {
   clearInterval(pollTimer);
   pending = null;
   $("newBanner").hidden = true;
+  state.summary = null;
+  renderCatchup();
   if (!state.tags.length) {
     inflight?.abort();
+    seq++; state.improving = false; state.ai = null;
     state.items = []; state.sources = []; state.topics = [];
     renderFilters(); renderRail();
     $("feed").replaceChildren(emptyState("Start with a topic", "Add a keyword or #tag above, or pick a suggestion. Posts from every platform appear here, newest first."));
@@ -121,17 +126,20 @@ async function load({ refresh = false } = {}) {
   inflight?.abort();             // a new tag cancels the previous request
   inflight = new AbortController();
   const my = ++seq;
+  state.improving = false;
   $("refreshBtn").disabled = true;
   $("feed").replaceChildren(...Array.from({ length: 3 }, () => el("li", "skeleton")));
   $("status").replaceChildren(note(`Gathering recent posts on ${state.tags.join(", ")} from 4 platforms…`, "info", "layers"));
   try {
-    const r = await fetch(feedUrl(refresh), { signal: inflight.signal });
+    const r = await fetch(feedUrl({ refresh }), { signal: inflight.signal });
     const d = await r.json();
     if (my !== seq) return;
     if (!r.ok) throw new Error(d.error || `Feed failed (HTTP ${r.status}).`);
     apply(d);
     render(true);
     pollTimer = setInterval(poll, POLL_MS);
+    if (d.ai?.pending) improve(my);
+    loadCost();
   } catch (err) {
     if (err.name === "AbortError" || my !== seq) return;
     $("feed").replaceChildren();
@@ -154,45 +162,135 @@ function apply(d) {
   if (state.filter !== "all" && !state.items.some((i) => i.platform === state.filter)) state.filter = "all";
 }
 
+// Second step: the posts are already on screen; the AI now widens the search and hides off-topic ones.
+async function improve(my) {
+  state.improving = true;
+  render(false, true);
+  let d = null;
+  try {
+    const r = await fetch(feedUrl({ ai: true }), { signal: inflight.signal });
+    if (r.ok) d = await r.json();
+  } catch { /* the plain feed stays */ }
+  if (my !== seq) return;
+  state.improving = false;
+  // Never move posts under someone who is reading or watching: offer the update instead.
+  const busy = window.scrollY > 200 || document.querySelector(".media iframe");
+  if (d && busy) { pending = d; offerPending(); render(false, true); }
+  else { if (d) apply(d); render(false); }
+  loadCost();
+}
+function offerPending() {
+  const known = new Set(state.items.map((i) => i.id));
+  const fresh = pending.items.filter((i) => !known.has(i.id)).length;
+  const kept = new Set(pending.items.map((i) => i.id));
+  if (!fresh && state.items.every((i) => kept.has(i.id))) { pending = null; return; }
+  const b = $("newBanner");
+  b.replaceChildren(icon("up"), fresh ? `${fresh} new post${fresh === 1 ? "" : "s"}` : "Show tidied feed");
+  b.hidden = false;
+}
+
 // Background refresh: look for new posts without moving the feed under the reader.
 async function poll() {
   if (document.hidden || !state.tags.length) return;
   try {
-    const d = await (await fetch(feedUrl(false))).json();
-    if (!d.items) return;
+    const my = seq;
+    const d = await (await fetch(feedUrl())).json();      // free: no AI until someone opens the new posts
+    if (!d.items || my !== seq || state.improving) return;
     const known = new Set(state.items.map((i) => i.id));
     const fresh = d.items.filter((i) => !known.has(i.id));
     if (fresh.length) {
       pending = d;
-      const b = $("newBanner");
-      b.replaceChildren(icon("up"), `${fresh.length} new post${fresh.length === 1 ? "" : "s"}`);
-      b.hidden = false;
+      offerPending();
     }
   } catch { /* silent: the next poll tries again */ }
 }
 function showPending() {
   if (!pending) return;
+  const more = pending.ai?.pending;
   apply(pending);
   pending = null;
   $("newBanner").hidden = true;
   render(true);
-  window.scrollTo({ top: 0, behavior: "smooth" });
+  window.scrollTo({ top: 0 });
+  if (more) improve(seq);
 }
 
 // ---------- rendering ----------
-function render(animate) {
+function render(animate, headOnly = false) {
   renderFilters();
   renderRail();
   const live = state.sources.filter((s) => s.count);
   const summary = el("div", "summary");
   summary.append(el("b", "", String(state.items.length)), ` posts from `, el("b", "", String(live.length)), ` platform${live.length === 1 ? "" : "s"} · updated ${timeAgo(state.generatedAt)}`);
   const notes = state.sources.filter((s) => s.state !== "ok" && s.state !== "not_configured").map((s) => note(`${s.name}: ${s.message}`, "warn", "alert"));
+  if (state.improving) { const s = el("span", "tidying"); s.append(icon("spark"), "AI is removing off-topic posts"); summary.append(s); }
   $("status").replaceChildren(summary, ...notes);
+  renderCatchup();
+  if (headOnly) return;
 
   const shown = state.filter === "all" ? state.items : state.items.filter((i) => i.platform === state.filter);
   $("feed").replaceChildren(...(shown.length
     ? shown.map((item, i) => card(item, animate ? i : -1))
     : [emptyState("Nothing recent matched", "Try a broader topic, another tag, or a longer time window.")]));
+}
+
+// ---------- catch me up ----------
+function renderCatchup() {
+  const box = $("catchup");
+  box.hidden = !(state.ai?.enabled && state.items.length >= 3 && state.tags.length);
+  if (box.hidden) return;
+  const s = state.summary;
+  if (!s || s.error) {
+    const b = el("button", "catchbtn");
+    b.type = "button";
+    b.append(icon("spark"), "Catch me up");
+    b.onclick = catchUp;
+    box.replaceChildren(b, el("span", "catchhint", s?.error || "A short summary of these posts, with links"));
+    return;
+  }
+  if (s.loading) { box.replaceChildren(note("Reading the latest posts…", "info", "spark")); return; }
+  const list = el("ol");
+  s.points.forEach((p) => {
+    const li = el("li");
+    li.append(el("p", "", p.text));
+    const src = el("div", "cites");
+    p.sources.forEach((c) => {
+      const link = a("", c.url, "cite");
+      const dot = el("span", "dot"); dot.style.background = PLATFORMS[c.platform]?.color;
+      link.append(dot, el("span", "", c.author));
+      link.setAttribute("aria-label", `Open ${c.author}'s post on ${PLATFORMS[c.platform]?.label || c.platform}`);
+      src.append(link);
+    });
+    li.append(src);
+    list.append(li);
+  });
+  const card = el("section", "brief");
+  card.append(el("h2", "", "What people are saying"), list,
+    el("p", "fine", `Written by AI from ${s.considered} recent posts. It can be wrong, so open the posts to check.`));
+  box.replaceChildren(card);
+}
+async function catchUp() {
+  const my = seq;
+  state.summary = { loading: true };
+  renderCatchup();
+  const p = new URLSearchParams({ days: state.days, lang: state.lang });
+  state.tags.forEach((t) => p.append("tags", t));
+  let result;
+  try {
+    const r = await fetch(`/api/summary?${p}`);
+    const d = await r.json();
+    result = r.ok ? d : { error: d.error || "There isn't a summary right now." };
+  } catch { result = { error: "You seem to be offline. Try again." }; }
+  if (my !== seq) return;
+  state.summary = result;
+  renderCatchup();
+  loadCost();
+}
+async function loadCost() {
+  try {
+    const u = await (await fetch("/api/usage")).json();
+    $("cost").textContent = u.llm_calls_today ? `AI cost today: $${u.today_usd.toFixed(4)} of $${u.daily_budget_usd.toFixed(2)}` : "";
+  } catch { /* not important */ }
 }
 
 function renderFilters() {

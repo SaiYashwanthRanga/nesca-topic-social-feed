@@ -10,11 +10,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import llm
+from . import gateway, llm, summary
 from .core import SourceError, StaleCache, normalise_topics
 from .sources import devto, hackernews, mastodon, youtube
 
@@ -90,20 +90,20 @@ def _ts(value: str) -> float:
         return 0.0
 
 
-@app.get("/api/feed")
-async def feed(tags: list[str] = Query(default=[], max_length=10),
-               q: str | None = Query(None, max_length=200),
-               days: int = Query(7, ge=1, le=30),
-               lang: str = Query("en", max_length=5),
-               refresh: bool = False):
-    # Accept either repeated ?tags= or one comma-separated ?q= string.
-    raw = list(tags) + ([s for s in (q or "").split(",")] if q else [])
-    topics = await llm.expand_topics(app.state.http, raw) or normalise_topics(raw)
-    if not topics:
-        return JSONResponse({"error": "Add at least one keyword or #tag, e.g. “latest AI updates”."}, status_code=400)
-    language = None if lang == "any" else lang
+def visitor(request: Request) -> str:
+    """Who is asking, for rate limiting only. Render puts the real address in X-Forwarded-For."""
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
 
-    results = await asyncio.gather(*(_run_source(n, topics, days, language, refresh) for n in SOURCES))
+
+async def _collect(raw: list[str], topics, days: int, lang: str, force: bool) -> tuple[list[dict], list[dict]]:
+    """All platforms in parallel -> (source statuses, deduplicated posts, newest first)."""
+    language = None if lang == "any" else lang
+    # YouTube always searches the plain keywords: its quota allows ~100 searches a day, and
+    # searching again with the AI's wording would spend it twice on the same topic.
+    plain = normalise_topics(raw)
+    results = await asyncio.gather(*(_run_source(n, plain if n == "youtube" else topics, days, language, force)
+                                     for n in SOURCES))
     statuses, items, seen = [], [], set()
     for status, data in results:
         statuses.append(status)
@@ -112,14 +112,58 @@ async def feed(tags: list[str] = Query(default=[], max_length=10),
                 seen.add(item["url"])
                 items.append(item)
     items.sort(key=lambda i: _ts(i["published_at"]), reverse=True)
-    items, removed = await llm.filter_relevant(app.state.http, topics, items)
+    return statuses, items
+
+
+@app.get("/api/feed")
+async def feed(request: Request,
+               tags: list[str] = Query(default=[], max_length=10),
+               q: str | None = Query(None, max_length=200),
+               days: int = Query(7, ge=1, le=30),
+               lang: str = Query("en", max_length=5),
+               refresh: bool = False,
+               ai: bool = False):
+    """Without `ai`: instant and free (keyword search plus anything the AI already worked out).
+    With `ai=true`: expand the topics and judge new posts. The page asks for the first, shows it, then the second."""
+    # Accept either repeated ?tags= or one comma-separated ?q= string.
+    raw = [t[:80] for t in [*tags, *(q or "").split(",")]]
+    who, client = visitor(request), app.state.http
+    smart = await llm.expand_topics(client, raw, who) if ai else llm.known_topics(raw)
+    topics = smart or normalise_topics(raw)
+    if not topics:
+        return JSONResponse({"error": "Add at least one keyword or #tag, e.g. “latest AI updates”."}, status_code=400)
+    statuses, items = await _collect(raw, topics, days, lang, refresh)
+    if ai:
+        await llm.filter_relevant(client, topics, items, who)
+    items, removed, unjudged = llm.apply_known(topics, items)
     return {
         "topics": [t.__dict__ for t in topics],
-        "ai": {"enabled": llm.enabled(), "expanded": any(t.expanded for t in topics), "filtered_out": removed},
+        "ai": {"enabled": llm.enabled(), "expanded": any(t.expanded for t in topics), "filtered_out": removed,
+               "pending": not ai and gateway.within_budget() and bool(unjudged or not smart)},
         "items": items,
         "sources": statuses,
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
+
+
+@app.get("/api/summary")
+async def catch_up(request: Request, tags: list[str] = Query(default=[], max_length=10),
+                   days: int = Query(7, ge=1, le=30), lang: str = Query("en", max_length=5)):
+    """The "Catch me up" briefing. It collects the posts itself, so its facts never come from the browser."""
+    raw = [t[:80] for t in tags]
+    topics = llm.known_topics(raw) or normalise_topics(raw)
+    if not topics:
+        return JSONResponse({"error": "Add a topic first."}, status_code=400)
+    _, items = await _collect(raw, topics, days, lang, False)
+    items = llm.apply_known(topics, items)[0]
+    scope = f"{'|'.join(t.raw.lower() for t in topics)}:{days}:{lang}"
+    result = await summary.brief(app.state.http, topics, items, scope, visitor(request))
+    return result or JSONResponse({"error": "There isn't a summary right now. The feed below is complete."}, status_code=503)
+
+
+@app.get("/api/usage")
+async def usage():
+    return gateway.usage()
 
 
 @app.get("/api/health")
